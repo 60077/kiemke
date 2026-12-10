@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Quét IMEI kiểm kê</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: Arial, sans-serif; background: #f4f6f9; color: #1d2433; }
+  header { background: #1F3864; color: #fff; padding: 10px 14px; font-weight: bold; font-size: 17px; }
+  .wrap { padding: 12px; max-width: 560px; margin: 0 auto; }
+  label { display: block; font-size: 13px; font-weight: bold; margin: 8px 0 4px; }
+  select, input { width: 100%; font-size: 16px; padding: 10px; border: 1px solid #c5ccd8; border-radius: 8px; background: #fff; }
+  .row { display: flex; gap: 8px; }
+  .row > * { flex: 1; }
+  button { font-size: 16px; padding: 12px; border: 0; border-radius: 8px; cursor: pointer; font-weight: bold; }
+  #btnStart { width: 100%; margin-top: 12px; background: #2e8b57; color: #fff; font-size: 18px; }
+  #btnStart.stop { background: #8b1a1a; }
+  #camBox { position: relative; margin-top: 10px; border-radius: 10px; overflow: hidden; background: #000; display: none; }
+  #video { width: 100%; display: block; }
+  #guide { position: absolute; left: 3%; right: 3%; top: 27.5%; height: 45%; border: 3px solid rgba(46,204,113,.9); border-radius: 8px; box-shadow: 0 0 0 999px rgba(0,0,0,.35); pointer-events: none; }
+  #guide.hit { border-color: #fff; }
+  .tools { display: none; gap: 8px; margin-top: 8px; }
+  .tools button { flex: 1; background: #e3e7ee; color: #1d2433; font-size: 14px; padding: 9px; }
+  #result { margin-top: 10px; padding: 14px; border-radius: 10px; font-size: 15px; display: none; }
+  #result .big { font-size: 22px; font-weight: bold; }
+  .ok { background: #d9f0d3; color: #1b5e20; }
+  .repeat { background: #fff3c4; color: #7a5a00; }
+  .conflict, .unknown, .error { background: #f8d0d0; color: #8b1a1a; }
+  .skip, .wait { background: #e3e7ee; color: #333; }
+  .manual { display: flex; gap: 8px; margin-top: 10px; }
+  .manual input { flex: 1; }
+  .manual button { background: #1F3864; color: #fff; }
+  .progress { background: #fff; border-radius: 8px; padding: 10px; margin-top: 10px; font-size: 13px; line-height: 1.6; }
+  .bar { height: 8px; background: #e3e7ee; border-radius: 4px; overflow: hidden; margin: 4px 0 6px; }
+  .bar > div { height: 100%; background: #2e8b57; width: 0; transition: width .3s; }
+  #history { margin-top: 10px; font-size: 13px; }
+  .h { background: #fff; border-radius: 6px; padding: 7px 9px; margin-bottom: 5px; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .h .t { overflow: hidden; }
+  .h .imei { font-family: monospace; font-weight: bold; }
+  .h button { background: #eee; font-size: 12px; padding: 5px 8px; font-weight: normal; flex-shrink: 0; }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; }
+  .dot.ok { background: #2e8b57; } .dot.repeat { background: #e0a800; } .dot.conflict, .dot.unknown { background: #c62828; }
+  .note { font-size: 12px; color: #666; margin-top: 6px; }
+</style>
+</head>
+<body>
+<header>Quét IMEI kiểm kê</header>
+<div class="wrap">
+  <div class="row">
+    <div>
+      <label for="store">Siêu thị</label>
+      <select id="store"><option value="">Đang tải...</option></select>
+    </div>
+    <div>
+      <label for="person">Người quét</label>
+      <input id="person" placeholder="Tên nhân viên">
+    </div>
+  </div>
+
+  <button id="btnStart">📷 Bắt đầu quét</button>
+  <div id="camBox"><video id="video" playsinline muted autoplay></video><div id="guide"></div></div>
+  <div class="tools" id="tools">
+    <button id="btnTorch" style="display:none">🔦 Bật đèn</button>
+    <button id="btnPause">⏸ Tạm dừng</button>
+  </div>
+  <div class="note">Đưa mã vạch IMEI vào khung xanh, cách 10–20 cm. Quét được sẽ bíp và rung. Mã vạch sản phẩm 13 số được tự bỏ qua.</div>
+
+  <div id="result"></div>
+
+  <div class="manual">
+    <input id="imei" placeholder="Hoặc gõ IMEI" autocomplete="off" autocapitalize="characters" spellcheck="false">
+    <button id="btnSend">Gửi</button>
+  </div>
+
+  <div class="progress" id="progress">Đang tải tiến độ...</div>
+  <div id="history"></div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js"></script>
+<script>
+  // Link web app Apps Script (bản triển khai "Bất kỳ ai")
+  var API = 'https://script.google.com/macros/s/AKfycbzyeqrcHRU37P9p3HJ2wib2arpJNU5-uHUjR2eDqBi8h-CE8PNpQ1qBK_tN4Etbn7vc/exec';
+
+  var $ = function (id) { return document.getElementById(id); };
+  var scanning = false, paused = false, busy = false;
+  var lastCode = '', lastTime = 0, torchOn = false;
+
+  function ls(k, v) { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (e) { return null; } }
+  function fmt(n) { return Number(n || 0).toLocaleString('vi-VN'); }
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
+
+  function api(body) {
+    return fetch(API, { method: 'POST', body: JSON.stringify(body) })
+      .then(function (r) { return r.json(); })
+      .then(function (d) { if (!d.ok) throw new Error(d.error || 'Lỗi máy chủ'); return d; });
+  }
+
+  var audioCtx = null;
+  function beep(ok) {
+    try {
+      audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+      var o = audioCtx.createOscillator(), g = audioCtx.createGain();
+      o.frequency.value = ok ? 1000 : 220; o.connect(g); g.connect(audioCtx.destination);
+      g.gain.value = 0.2; o.start(); o.stop(audioCtx.currentTime + (ok ? 0.1 : 0.45));
+    } catch (e) {}
+    try { if (navigator.vibrate) navigator.vibrate(ok ? 70 : [200, 80, 200]); } catch (e) {}
+  }
+
+  function showResult(cls, title, detail) {
+    var r = $('result');
+    r.className = cls;
+    r.innerHTML = '<div class="big">' + esc(title) + '</div>' + (detail ? '<div>' + detail + '</div>' : '');
+    r.style.display = 'block';
+  }
+
+  function showProgress(p) {
+    if (!p) return;
+    var pct = p.total ? Math.round(p.found * 1000 / p.total) / 10 : 0;
+    var html = '<b>Tiến độ: ' + fmt(p.found) + ' / ' + fmt(p.total) + ' máy (' + pct + '%)</b>' +
+      '<div class="bar"><div style="width:' + pct + '%"></div></div>';
+    (p.stores || Object.keys(p.byStore)).forEach(function (s) { html += s + ': <b>' + fmt(p.byStore[s]) + '</b><br>'; });
+    $('progress').innerHTML = html;
+  }
+
+  function addHistory(res) {
+    var div = document.createElement('div');
+    div.className = 'h';
+    var name = res.item ? res.item.ten : '';
+    div.innerHTML = '<div class="t"><span class="dot ' + res.status + '"></span><span class="imei">' + esc(res.imei) +
+      '</span> ' + esc(res.message) + (name ? '<br><small>' + esc(name) + '</small>' : '') + '</div>';
+    if (res.row) {
+      var btn = document.createElement('button');
+      btn.textContent = 'Hoàn tác';
+      btn.onclick = function () {
+        btn.disabled = true;
+        api({ api: 'undo', row: res.row, imei: res.imei })
+          .then(function (d) { div.remove(); showProgress(d.progress); showResult('repeat', 'Đã hoàn tác', esc(res.imei)); })
+          .catch(function (e) { btn.disabled = false; showResult('error', 'Lỗi hoàn tác', esc(e.message)); });
+      };
+      div.appendChild(btn);
+    }
+    var h = $('history');
+    h.insertBefore(div, h.firstChild);
+    while (h.children.length > 30) h.removeChild(h.lastChild);
+  }
+
+  function submit(code, fromCamera) {
+    code = String(code || '').replace(/\s+/g, '');
+    if (!code) return;
+    if (!$('store').value) { showResult('error', 'Chưa chọn siêu thị'); beep(false); return; }
+    if (busy) return;
+    busy = true;
+    ls('kk_store', $('store').value); ls('kk_person', $('person').value.trim());
+    showResult('wait', 'Đang ghi...', esc(code));
+    api({ api: 'scan', store: $('store').value, imei: code, person: $('person').value.trim() })
+      .then(function (d) {
+        var res = d.result;
+        var detail = res.item ? esc(res.item.ten) + '<br>Giá: ' + fmt(res.item.gia) + 'đ · ' + esc(res.imei) : 'IMEI: ' + esc(res.imei);
+        showResult(res.status, res.message, detail);
+        beep(res.status === 'ok');
+        if (res.status !== 'skip') addHistory(res);
+        showProgress(res.progress);
+        if (!fromCamera) $('imei').value = '';
+      })
+      .catch(function (e) {
+        showResult('error', 'Lỗi, chưa ghi được', esc(e.message) + '<br>Kiểm tra mạng rồi quét lại.');
+        beep(false);
+        lastCode = ''; // cho phép quét lại ngay
+      })
+      .then(function () { busy = false; });
+  }
+
+  function onDecoded(text) {
+    if (paused || busy) return;
+    var code = String(text || '').replace(/\s+/g, '');
+    var now = Date.now();
+    if (code === lastCode && now - lastTime < 4000) return; // tránh ghi 2 lần cùng 1 mã
+    lastCode = code; lastTime = now;
+    if (/^\d{13}$/.test(code)) { // EAN-13: mã sản phẩm trên hộp
+      showResult('skip', 'Mã sản phẩm, bỏ qua', esc(code) + '<br>Đưa mã vạch IMEI vào khung.');
+      return;
+    }
+    submit(code, true);
+  }
+
+  /* ---------- Bộ quét: đọc khung hình camera ở độ phân giải gốc ---------- */
+  var stream = null, track = null, loopTimer = null, detector = null, zx = null;
+  var canvas = document.createElement('canvas');
+  var ctx2 = canvas.getContext('2d', { willReadFrequently: true });
+
+  async function initDecoder() {
+    if (detector || zx) return true;
+    if ('BarcodeDetector' in window) {
+      try {
+        var sup = await BarcodeDetector.getSupportedFormats();
+        var want = ['code_128', 'code_39', 'code_93', 'ean_13', 'itf', 'qr_code', 'data_matrix'].filter(function (f) { return sup.indexOf(f) >= 0; });
+        if (want.indexOf('code_128') >= 0) detector = new BarcodeDetector({ formats: want });
+      } catch (e) {}
+    }
+    if (!detector && window.ZXing) {
+      var B = ZXing.BarcodeFormat, hints = new Map();
+      hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [B.CODE_128, B.CODE_39, B.CODE_93, B.EAN_13, B.ITF, B.QR_CODE, B.DATA_MATRIX]);
+      hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
+      zx = new ZXing.MultiFormatReader();
+      zx.setHints(hints);
+    }
+    return !!(detector || zx);
+  }
+
+  function zxDecode(c) {
+    try {
+      var bmp = new ZXing.BinaryBitmap(new ZXing.HybridBinarizer(new ZXing.HTMLCanvasElementLuminanceSource(c)));
+      return [zx.decodeWithState(bmp).getText()];
+    } catch (e) { return []; }
+  }
+
+  function grab(video, y, h) {
+    var vw = video.videoWidth;
+    canvas.width = vw; canvas.height = h;
+    ctx2.drawImage(video, 0, y, vw, h, 0, 0, vw, h);
+    return canvas;
+  }
+
+  async function decodeFrame(video) {
+    var vh = video.videoHeight;
+    if (!video.videoWidth || !vh) return [];
+    var bh = Math.round(vh * 0.45), by = Math.round((vh - bh) / 2);
+    if (detector) {
+      var r = await detector.detect(grab(video, by, bh));
+      return r.map(function (x) { return x.rawValue; });
+    }
+    var codes = zxDecode(grab(video, by, bh));
+    // ZXing chỉ trả 1 mã: nếu là mã sản phẩm thì thử nửa trên / nửa dưới để tìm mã IMEI
+    if (codes.length && /^\d{13}$/.test(codes[0])) {
+      var half = Math.round(bh / 2);
+      [by, by + half].forEach(function (y) {
+        zxDecode(grab(video, y, half)).forEach(function (t) { if (codes.indexOf(t) < 0) codes.push(t); });
+      });
+    }
+    return codes;
+  }
+
+  function handleCodes(codes) {
+    if (!codes.length) return;
+    var imeis = codes.filter(function (c) { return !/^\d{13}$/.test(String(c).replace(/\s+/g, '')); });
+    $('guide').className = 'hit';
+    setTimeout(function () { $('guide').className = ''; }, 250);
+    onDecoded(imeis.length ? imeis[0] : codes[0]);
+  }
+
+  async function loop() {
+    if (!scanning) return;
+    if (!paused && !busy) {
+      try { handleCodes(await decodeFrame($('video'))); } catch (e) {}
+    }
+    loopTimer = setTimeout(loop, detector ? 80 : 120);
+  }
+
+  async function startScan() {
+    if (!$('store').value) { showResult('error', 'Chọn siêu thị trước khi quét'); return; }
+    beep(true); // mở khóa âm thanh trên iPhone
+    if (!(await initDecoder())) { showResult('error', 'Không tải được bộ đọc mã vạch', 'Kiểm tra mạng rồi tải lại trang.'); return; }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      showResult('error', 'Trình duyệt không hỗ trợ camera', 'Hãy mở trang bằng Chrome (Android) hoặc Safari (iPhone).'); return;
+    }
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+      });
+    } catch (err) {
+      showResult('error', 'Không mở được camera',
+        'Hãy cho phép trình duyệt dùng camera (biểu tượng ổ khóa cạnh địa chỉ trang → Camera → Cho phép), rồi bấm lại.<br><small>' + esc(err && err.name ? err.name + ': ' + err.message : err) + '</small>');
+      return;
+    }
+    track = stream.getVideoTracks()[0];
+    try { await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch (e) {}
+    var v = $('video');
+    v.srcObject = stream;
+    $('camBox').style.display = 'block';
+    try { await v.play(); } catch (e) {}
+    scanning = true; paused = false; lastCode = '';
+    $('btnStart').textContent = '⏹ Dừng quét'; $('btnStart').className = 'stop';
+    $('tools').style.display = 'flex'; $('btnPause').textContent = '⏸ Tạm dừng';
+    try { var caps = track.getCapabilities ? track.getCapabilities() : {}; $('btnTorch').style.display = caps.torch ? '' : 'none'; } catch (e) {}
+    showResult('wait', 'Camera đã bật', 'Đưa mã vạch IMEI vào khung xanh.');
+    loop();
+  }
+
+  function stopScan() {
+    scanning = false; torchOn = false;
+    clearTimeout(loopTimer);
+    if (stream) stream.getTracks().forEach(function (t) { t.stop(); });
+    stream = null; track = null; $('video').srcObject = null;
+    $('camBox').style.display = 'none'; $('tools').style.display = 'none'; $('btnTorch').style.display = 'none';
+    $('btnStart').textContent = '📷 Bắt đầu quét'; $('btnStart').className = '';
+  }
+
+  $('btnStart').onclick = function () { scanning ? stopScan() : startScan(); };
+  $('btnPause').onclick = function () {
+    paused = !paused;
+    this.textContent = paused ? '▶ Tiếp tục' : '⏸ Tạm dừng';
+    if (paused) showResult('wait', 'Đã tạm dừng', 'Bấm Tiếp tục để quét tiếp.');
+    else lastCode = '';
+  };
+  $('btnTorch').onclick = function () {
+    torchOn = !torchOn;
+    if (track) track.applyConstraints({ advanced: [{ torch: torchOn }] }).catch(function () {});
+    this.textContent = torchOn ? '🔦 Tắt đèn' : '🔦 Bật đèn';
+  };
+  $('btnSend').onclick = function () { submit($('imei').value, false); };
+  $('imei').addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); submit($('imei').value, false); } });
+  $('store').onchange = function () { ls('kk_store', this.value); };
+
+  api({ api: 'init' }).then(function (d) {
+    var sel = $('store');
+    sel.innerHTML = '<option value="">-- Chọn siêu thị --</option>';
+    d.stores.forEach(function (s) { var o = document.createElement('option'); o.value = s; o.textContent = s; sel.appendChild(o); });
+    var saved = ls('kk_store'); if (saved && d.stores.indexOf(saved) >= 0) sel.value = saved;
+    var pn = ls('kk_person'); if (pn) $('person').value = pn;
+    showProgress(d.progress);
+  }).catch(function (e) {
+    $('store').innerHTML = '<option value="">Lỗi tải dữ liệu</option>';
+    showResult('error', 'Không kết nối được file kiểm kê', esc(e.message));
+  });
+</script>
+</body>
+</html>
