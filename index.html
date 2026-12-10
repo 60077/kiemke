@@ -42,6 +42,19 @@
   .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; }
   .dot.ok { background: #2e8b57; } .dot.repeat { background: #e0a800; } .dot.conflict, .dot.unknown { background: #c62828; }
   .note { font-size: 12px; color: #666; margin-top: 6px; }
+  #confirm { display: none; margin-top: 10px; padding: 14px; border-radius: 10px; border: 2px solid transparent; }
+  #confirm.ok { border-color: #2e8b57; } #confirm.repeat { border-color: #e0a800; }
+  #confirm.conflict, #confirm.unknown { border-color: #c62828; } #confirm.wait, #confirm.skip { border-color: #9aa3b2; }
+  #cCode { font-family: monospace; font-size: 22px; font-weight: bold; word-break: break-all; }
+  #cStatus { font-size: 18px; font-weight: bold; margin-top: 4px; }
+  #cItem { font-size: 15px; margin-top: 4px; }
+  .cbtns { display: flex; gap: 10px; margin-top: 12px; }
+  .cbtns button { flex: 1; font-size: 19px; padding: 15px 8px; }
+  #btnOk { background: #2e8b57; color: #fff; }
+  #btnOk.warn { background: #b8860b; }
+  #btnSkip { background: #5f6b7a; color: #fff; }
+  #cAlt { margin-top: 10px; font-size: 13px; }
+  #cAlt button { display: block; width: 100%; margin-top: 6px; background: #fff; border: 1px solid #1F3864; color: #1F3864; font-family: monospace; font-size: 15px; font-weight: normal; padding: 9px; text-align: left; }
 </style>
 </head>
 <body>
@@ -64,7 +77,14 @@
     <button id="btnTorch" style="display:none">🔦 Bật đèn</button>
     <button id="btnPause">⏸ Tạm dừng</button>
   </div>
-  <div class="note">Đưa mã vạch IMEI vào khung xanh, cách 10–20 cm. Quét được sẽ bíp và rung. Mã vạch sản phẩm 13 số được tự bỏ qua.</div>
+  <div id="confirm">
+    <div id="cCode"></div>
+    <div id="cStatus"></div>
+    <div id="cItem"></div>
+    <div class="cbtns"><button id="btnOk">✔ Ghi nhận</button><button id="btnSkip">✖ Bỏ qua</button></div>
+    <div id="cAlt"></div>
+  </div>
+  <div class="note">Đưa mã vạch IMEI vào khung xanh, cách 10–20 cm. Thấy mã, camera tự dừng và hiện thông tin máy: đúng thì bấm Ghi nhận, sai thì bấm Bỏ qua. Mã vạch sản phẩm trên hộp được tự bỏ qua.</div>
 
   <div id="result"></div>
 
@@ -84,7 +104,7 @@
 
   var $ = function (id) { return document.getElementById(id); };
   var scanning = false, paused = false, busy = false;
-  var lastCode = '', lastTime = 0, torchOn = false;
+  var torchOn = false, pending = null, ignored = {};
 
   function ls(k, v) { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (e) { return null; } }
   function fmt(n) { return Number(n || 0).toLocaleString('vi-VN'); }
@@ -145,11 +165,12 @@
     while (h.children.length > 30) h.removeChild(h.lastChild);
   }
 
-  function submit(code, fromCamera) {
+  function submit(code, fromCamera, done) {
     code = String(code || '').replace(/\s+/g, '');
     if (!code) return;
     if (!$('store').value) { showResult('error', 'Chưa chọn siêu thị'); beep(false); return; }
     if (busy) return;
+    done = done || function () {};
     busy = true;
     ls('kk_store', $('store').value); ls('kk_person', $('person').value.trim());
     showResult('wait', 'Đang ghi...', esc(code));
@@ -162,27 +183,102 @@
         if (res.status !== 'skip') addHistory(res);
         showProgress(res.progress);
         if (!fromCamera) $('imei').value = '';
+        done(true);
       })
       .catch(function (e) {
         showResult('error', 'Lỗi, chưa ghi được', esc(e.message) + '<br>Kiểm tra mạng rồi quét lại.');
         beep(false);
-        lastCode = ''; // cho phép quét lại ngay
+        done(false);
       })
       .then(function () { busy = false; });
   }
 
-  function onDecoded(text) {
-    if (paused || busy) return;
-    var code = String(text || '').replace(/\s+/g, '');
-    var now = Date.now();
-    if (code === lastCode && now - lastTime < 4000) return; // tránh ghi 2 lần cùng 1 mã
-    lastCode = code; lastTime = now;
-    if (/^\d{13}$/.test(code)) { // EAN-13: mã sản phẩm trên hộp
-      showResult('skip', 'Mã sản phẩm, bỏ qua', esc(code) + '<br>Đưa mã vạch IMEI vào khung.');
-      return;
+  /* ---------- Xác nhận trước khi ghi ---------- */
+  var RANK = { ok: 0, repeat: 1, conflict: 2, unknown: 3, skip: 4, wait: 5 };
+  var LABEL = { ok: '✔ Ghi nhận', repeat: 'Vẫn ghi nhận', conflict: 'Vẫn ghi nhận', unknown: 'Vẫn ghi nhận', skip: 'Vẫn ghi nhận', wait: '✔ Ghi nhận' };
+
+  function hideConfirm() { $('confirm').style.display = 'none'; pending = null; }
+
+  function renderConfirm(cur, all) {
+    pending = { cur: cur, all: all };
+    var box = $('confirm');
+    box.className = cur.status;
+    $('cCode').textContent = cur.imei;
+    $('cStatus').textContent = cur.message;
+    $('cItem').innerHTML = cur.item ? esc(cur.item.ten) + (cur.item.gia ? ' · ' + fmt(cur.item.gia) + 'đ' : '') : '';
+    $('btnOk').textContent = LABEL[cur.status] || '✔ Ghi nhận';
+    $('btnOk').className = cur.status === 'ok' || cur.status === 'wait' ? '' : 'warn';
+    $('btnOk').disabled = false; $('btnSkip').disabled = false;
+    var alt = $('cAlt');
+    alt.innerHTML = '';
+    var others = all.filter(function (r) { return r.imei !== cur.imei; });
+    if (others.length) {
+      alt.appendChild(document.createTextNode('Mã khác trong khung, bấm để chọn:'));
+      others.forEach(function (r) {
+        var b = document.createElement('button');
+        b.textContent = r.imei + '  ·  ' + r.message;
+        b.onclick = function () { renderConfirm(r, all); };
+        alt.appendChild(b);
+      });
     }
-    submit(code, true);
+    box.style.display = 'block';
   }
+
+  // Mã đã ghi / đã bỏ qua: không hỏi lại cho tới khi mã rời khỏi khung hình ít nhất 2,5 giây
+  function ignore(code) { ignored[code] = Date.now(); }
+
+  function onCodes(codes) {
+    if (pending || paused || busy) return;
+    var now = Date.now();
+    codes = codes.map(function (c) { return String(c || '').replace(/\s+/g, ''); })
+      .filter(function (c, i, arr) {
+        if (!c || arr.indexOf(c) !== i) return false;
+        if (ignored[c] && now - ignored[c] < 2500) { ignored[c] = now; return false; }
+        return true;
+      });
+    if (!codes.length) return;
+    if (!$('store').value) { showResult('error', 'Chưa chọn siêu thị'); return; }
+    beep(true);
+    $('guide').className = 'hit';
+    setTimeout(function () { $('guide').className = ''; }, 250);
+    renderConfirm({ imei: codes[0], status: 'wait', message: 'Đang tra cứu...', item: null },
+      codes.map(function (c) { return { imei: c, status: 'wait', message: 'Đang tra cứu...', item: null }; }));
+    api({ api: 'lookup', store: $('store').value, codes: codes })
+      .then(function (d) {
+        if (!pending) return;
+        var res = d.results.slice().sort(function (x, y) { return RANK[x.status] - RANK[y.status]; });
+        var best = res[0];
+        if (best.status === 'skip') { // chỉ thấy mã sản phẩm: tự bỏ qua, không làm phiền
+          res.forEach(function (r) { ignore(r.imei); });
+          hideConfirm();
+          showResult('skip', 'Mã sản phẩm, bỏ qua', esc(best.imei) + (best.item ? ' · ' + esc(best.item.ten) : '') + '<br>Đưa mã vạch IMEI vào khung.');
+          return;
+        }
+        if (best.status !== 'ok') beep(false);
+        renderConfirm(best, res);
+      })
+      .catch(function (e) {
+        if (!pending) return;
+        renderConfirm({ imei: codes[0], status: 'unknown', message: 'Chưa tra cứu được (lỗi mạng), vẫn có thể ghi nhận', item: null },
+          codes.map(function (c) { return { imei: c, status: 'unknown', message: 'Chưa tra cứu được', item: null }; }));
+      });
+  }
+
+  $('btnOk').onclick = function () {
+    if (!pending) return;
+    var code = pending.cur.imei;
+    $('btnOk').disabled = true; $('btnSkip').disabled = true;
+    submit(code, true, function (ok) {
+      if (ok) { pending.all.forEach(function (r) { ignore(r.imei); }); hideConfirm(); }
+      else { $('btnOk').disabled = false; $('btnSkip').disabled = false; }
+    });
+  };
+  $('btnSkip').onclick = function () {
+    if (!pending) return;
+    pending.all.forEach(function (r) { ignore(r.imei); });
+    hideConfirm();
+    showResult('skip', 'Đã bỏ qua', 'Đưa mã vạch IMEI tiếp theo vào khung.');
+  };
 
   /* ---------- Bộ quét: đọc khung hình camera ở độ phân giải gốc ---------- */
   var stream = null, track = null, loopTimer = null, detector = null, zx = null;
@@ -231,7 +327,7 @@
       return r.map(function (x) { return x.rawValue; });
     }
     var codes = zxDecode(grab(video, by, bh));
-    // ZXing chỉ trả 1 mã: nếu là mã sản phẩm thì thử nửa trên / nửa dưới để tìm mã IMEI
+    // ZXing chỉ trả 1 mã: nếu giống mã sản phẩm (13 số) thì thử thêm nửa trên / nửa dưới để tìm mã khác
     if (codes.length && /^\d{13}$/.test(codes[0])) {
       var half = Math.round(bh / 2);
       [by, by + half].forEach(function (y) {
@@ -241,18 +337,10 @@
     return codes;
   }
 
-  function handleCodes(codes) {
-    if (!codes.length) return;
-    var imeis = codes.filter(function (c) { return !/^\d{13}$/.test(String(c).replace(/\s+/g, '')); });
-    $('guide').className = 'hit';
-    setTimeout(function () { $('guide').className = ''; }, 250);
-    onDecoded(imeis.length ? imeis[0] : codes[0]);
-  }
-
   async function loop() {
     if (!scanning) return;
-    if (!paused && !busy) {
-      try { handleCodes(await decodeFrame($('video'))); } catch (e) {}
+    if (!paused && !busy && !pending) {
+      try { var c = await decodeFrame($('video')); if (c.length) onCodes(c); } catch (e) {}
     }
     loopTimer = setTimeout(loop, detector ? 80 : 120);
   }
@@ -280,7 +368,7 @@
     v.srcObject = stream;
     $('camBox').style.display = 'block';
     try { await v.play(); } catch (e) {}
-    scanning = true; paused = false; lastCode = '';
+    scanning = true; paused = false; hideConfirm();
     $('btnStart').textContent = '⏹ Dừng quét'; $('btnStart').className = 'stop';
     $('tools').style.display = 'flex'; $('btnPause').textContent = '⏸ Tạm dừng';
     try { var caps = track.getCapabilities ? track.getCapabilities() : {}; $('btnTorch').style.display = caps.torch ? '' : 'none'; } catch (e) {}
@@ -290,7 +378,7 @@
 
   function stopScan() {
     scanning = false; torchOn = false;
-    clearTimeout(loopTimer);
+    clearTimeout(loopTimer); hideConfirm();
     if (stream) stream.getTracks().forEach(function (t) { t.stop(); });
     stream = null; track = null; $('video').srcObject = null;
     $('camBox').style.display = 'none'; $('tools').style.display = 'none'; $('btnTorch').style.display = 'none';
@@ -302,7 +390,6 @@
     paused = !paused;
     this.textContent = paused ? '▶ Tiếp tục' : '⏸ Tạm dừng';
     if (paused) showResult('wait', 'Đã tạm dừng', 'Bấm Tiếp tục để quét tiếp.');
-    else lastCode = '';
   };
   $('btnTorch').onclick = function () {
     torchOn = !torchOn;
